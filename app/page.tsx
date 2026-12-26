@@ -1,14 +1,13 @@
 "use client"
 
 import { useAuth } from "@/lib/auth-context"
-import { useRouter } from "next/navigation"
-import { Button } from "@/components/ui/button"
+import { Button, buttonVariants } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
-import { Cat, Scale, TrendingUp, Share2, AlertCircle, Plus, Settings, LogOut } from "lucide-react"
+import { Cat, Scale, TrendingUp, Share2, AlertCircle, Plus, Settings, LogOut, RefreshCw } from "lucide-react"
 import Link from "next/link"
-import { useState, useEffect } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 import { CatLoader } from "@/components/cat-loader"
-import { collection, query, where, getDocs, type Timestamp, orderBy, limit } from "firebase/firestore"
+import { collection, onSnapshot, query, where } from "firebase/firestore"
 import { db } from "@/lib/firebase"
 import { AddCatDialog } from "@/components/add-cat-dialog"
 import {
@@ -22,88 +21,113 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog"
 import { useToast } from "@/hooks/use-toast"
+import { ThemeToggle } from "@/components/theme-toggle"
+import { cn } from "@/lib/utils"
+import { fetchLatestWeight } from "@/lib/cats"
+import { relativeDateLabel } from "@/lib/date"
+import type { CatData } from "@/lib/types"
 
-interface CatData {
-  id: string
-  name: string
-  breed?: string
-  birthDate?: string
-  imageUrl?: string
-  ownerId: string
-  collaborators?: { userId: string; email: string }[]
-  createdAt: Timestamp
-  lastWeight?: number
-  lastWeightDate?: Timestamp
+interface CatsState {
+  uid: string
+  cats: CatData[]
+  error: string | null
 }
 
 export default function HomePage() {
-  const { user, loading, signInWithGoogle, signOut } = useAuth()
-  const router = useRouter()
+  const { user, loading, displayName, signInWithGoogle, signOut } = useAuth()
   const { toast } = useToast()
   const [authError, setAuthError] = useState<string | null>(null)
-  const [cats, setCats] = useState<CatData[]>([])
-  const [loadingCats, setLoadingCats] = useState(true)
+  const [catsState, setCatsState] = useState<CatsState | null>(null)
+  const [retryKey, setRetryKey] = useState(0)
   const [showAddDialog, setShowAddDialog] = useState(false)
   const [showLogoutDialog, setShowLogoutDialog] = useState(false)
+  // 旧データ（lastWeight が未設定）の最新体重キャッシュ
+  const legacyCache = useRef(new Map<string, { weight: number; date: CatData["lastWeightDate"] } | null>())
 
   useEffect(() => {
-    if (user) {
-      loadCats()
-    }
-  }, [user])
-
-  const loadCats = async () => {
     if (!user) return
 
-    setLoadingCats(true)
-    try {
-      const catsRef = collection(db, "cats")
+    const uid = user.uid
+    let cancelled = false
+    let ownerCats: CatData[] = []
+    let collaboratorCats: CatData[] = []
 
-      // Get cats where user is owner
-      const ownerQuery = query(catsRef, where("ownerId", "==", user.uid))
-      const ownerSnapshot = await getDocs(ownerQuery)
+    const emit = async () => {
+      const map = new Map<string, CatData>()
+      for (const cat of [...ownerCats, ...collaboratorCats]) {
+        map.set(cat.id, cat)
+      }
+      const merged = Array.from(map.values())
 
-      const catsData: CatData[] = []
-      ownerSnapshot.forEach((doc) => {
-        catsData.push({ id: doc.id, ...doc.data() } as CatData)
-      })
-
-      // Get cats where user is collaborator
-      const collaboratorQuery = query(catsRef, where("collaboratorIds", "array-contains", user.uid))
-      const collaboratorSnapshot = await getDocs(collaboratorQuery)
-
-      collaboratorSnapshot.forEach((doc) => {
-        if (!catsData.find((cat) => cat.id === doc.id)) {
-          catsData.push({ id: doc.id, ...doc.data() } as CatData)
-        }
-      })
-
-      // Fetch latest weight for each cat
-      const catsWithWeight = await Promise.all(
-        catsData.map(async (cat) => {
-          const weightsRef = collection(db, "weights")
-          const weightQuery = query(weightsRef, where("catId", "==", cat.id), orderBy("date", "desc"), limit(1))
-          const weightSnapshot = await getDocs(weightQuery)
-
-          if (!weightSnapshot.empty) {
-            const weightDoc = weightSnapshot.docs[0]
-            return {
-              ...cat,
-              lastWeight: weightDoc.data().weight,
-              lastWeightDate: weightDoc.data().date,
+      // 旧データの最新体重を 1 回だけ取得して補完する
+      const completed = await Promise.all(
+        merged.map(async (cat) => {
+          if (cat.lastWeight !== undefined) return cat
+          let cached = legacyCache.current.get(cat.id)
+          if (cached === undefined) {
+            try {
+              cached = await fetchLatestWeight(cat.id)
+            } catch (error) {
+              console.error("Error loading legacy latest weight:", error)
+              cached = null
             }
+            legacyCache.current.set(cat.id, cached)
           }
-          return cat
+          return {
+            ...cat,
+            lastWeight: cached ? cached.weight : null,
+            lastWeightDate: cached ? cached.date ?? null : null,
+          }
         }),
       )
 
-      setCats(catsWithWeight)
-    } catch (error) {
-      console.error("Error loading cats:", error)
-    } finally {
-      setLoadingCats(false)
+      if (!cancelled) {
+        setCatsState({ uid, cats: completed, error: null })
+      }
     }
-  }
+
+    const handleError = (error: unknown) => {
+      console.error("Error loading cats:", error)
+      if (cancelled) return
+      setCatsState({
+        uid,
+        cats: [],
+        error: "猫の情報の読み込みに失敗しました。通信環境を確認してください。",
+      })
+    }
+
+    const catsRef = collection(db, "cats")
+
+    // リアルタイムに同期する
+    const unsubscribeOwner = onSnapshot(
+      query(catsRef, where("ownerId", "==", uid)),
+      (snapshot) => {
+        ownerCats = snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() }) as CatData)
+        void emit()
+      },
+      handleError,
+    )
+
+    const unsubscribeCollaborator = onSnapshot(
+      query(catsRef, where("collaboratorIds", "array-contains", uid)),
+      (snapshot) => {
+        collaboratorCats = snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() }) as CatData)
+        void emit()
+      },
+      handleError,
+    )
+
+    return () => {
+      cancelled = true
+      unsubscribeOwner()
+      unsubscribeCollaborator()
+    }
+  }, [user, retryKey])
+
+  const currentState = user && catsState && catsState.uid === user.uid ? catsState : null
+  const cats = currentState?.cats ?? []
+  const loadingCats = !currentState
+  const loadError = currentState?.error ?? null
 
   const handleSignOut = async () => {
     try {
@@ -122,23 +146,24 @@ export default function HomePage() {
     }
   }
 
-  const handleSignIn = async () => {
+  const handleSignIn = useCallback(async () => {
     try {
       setAuthError(null)
       await signInWithGoogle()
-    } catch (error: any) {
+    } catch (error: unknown) {
       console.error("Authentication error:", error)
-      if (error.code === "auth/unauthorized-domain") {
+      const code = (error as { code?: string })?.code
+      if (code === "auth/unauthorized-domain") {
         setAuthError(
           "このドメインは認証が許可されていません。Firebaseコンソールで現在のドメインを許可リストに追加してください。",
         )
-      } else if (error.code === "auth/popup-closed-by-user") {
+      } else if (code === "auth/popup-closed-by-user") {
         setAuthError("ログインがキャンセルされました")
       } else {
         setAuthError("ログインに失敗しました。もう一度お試しください。")
       }
     }
-  }
+  }, [signInWithGoogle])
 
   if (loading) {
     return (
@@ -155,7 +180,7 @@ export default function HomePage() {
           <div className="max-w-4xl mx-auto text-center space-y-8 sm:space-y-12">
             <div className="space-y-4 sm:space-y-6">
               <div className="inline-block p-4 sm:p-5 bg-primary/10 rounded-3xl animate-bounce-slow">
-                <Cat className="w-16 sm:w-20 md:w-24 h-16 sm:h-20 md:h-24 text-primary" />
+                <Cat className="w-16 sm:w-20 md:w-24 h-16 sm:h-20 md:h-24 text-primary" aria-hidden="true" />
               </div>
               <h1 className="text-4xl sm:text-5xl md:text-6xl lg:text-7xl font-extrabold tracking-tight text-balance leading-[1.1]">
                 愛猫の健康を
@@ -163,14 +188,18 @@ export default function HomePage() {
                 <span className="text-primary">もっと身近に。</span>
               </h1>
               <p className="text-lg sm:text-xl md:text-2xl text-muted-foreground text-pretty max-w-2xl mx-auto leading-relaxed">
-                毎日の体重を記録して、AIが健康状態を分析。
+                毎日の体重を記録して、AIが変化をわかりやすく分析。
                 大切な家族の小さな変化を見逃しません。
               </p>
             </div>
 
             <div className="flex flex-col items-center gap-4 sm:gap-6">
-              <Button size="lg" onClick={handleSignIn} className="text-lg sm:text-xl px-10 sm:px-14 py-6 sm:py-8 h-auto rounded-2xl shadow-xl hover:shadow-2xl transition-all hover:scale-105 active:scale-95 w-full sm:w-auto">
-                <svg className="w-5 sm:w-6 h-5 sm:h-6 mr-3" viewBox="0 0 24 24">
+              <Button
+                size="lg"
+                onClick={handleSignIn}
+                className="text-lg sm:text-xl px-10 sm:px-14 py-6 sm:py-8 h-auto rounded-2xl shadow-xl hover:shadow-2xl transition-all hover:scale-105 active:scale-95 w-full sm:w-auto"
+              >
+                <svg className="w-5 sm:w-6 h-5 sm:h-6" viewBox="0 0 24 24" aria-hidden="true">
                   <path
                     fill="currentColor"
                     d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"
@@ -192,8 +221,11 @@ export default function HomePage() {
               </Button>
 
               {authError && (
-                <div className="flex items-start gap-2 p-4 bg-destructive/10 border border-destructive/20 rounded-xl text-destructive max-w-md animate-in fade-in slide-in-from-top-2">
-                  <AlertCircle className="w-5 h-5 shrink-0 mt-0.5" />
+                <div
+                  role="alert"
+                  className="flex items-start gap-2 p-4 bg-destructive/10 border border-destructive/20 rounded-xl text-destructive max-w-md animate-in fade-in slide-in-from-top-2"
+                >
+                  <AlertCircle className="w-5 h-5 shrink-0 mt-0.5" aria-hidden="true" />
                   <p className="text-sm font-medium">{authError}</p>
                 </div>
               )}
@@ -202,12 +234,15 @@ export default function HomePage() {
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-6 sm:gap-8 mt-12 sm:mt-24">
               {[
                 { icon: Scale, title: "簡単記録", desc: "日付と体重を入れるだけ。一瞬で完了。" },
-                { icon: TrendingUp, title: "AI分析", desc: "最新のGeminiが健康状態を的確に診断。" },
-                { icon: Share2, title: "家族で共有", desc: "大切な情報をリアルタイムに共同管理。" }
-              ].map((feature, i) => (
-                <div key={i} className="flex flex-col items-center p-6 bg-card rounded-3xl border shadow-sm hover:shadow-md transition-shadow">
+                { icon: TrendingUp, title: "AI分析", desc: "AIが体重の変化をわかりやすく分析。" },
+                { icon: Share2, title: "家族で共有", desc: "大切な情報をリアルタイムに共同管理。" },
+              ].map((feature) => (
+                <div
+                  key={feature.title}
+                  className="flex flex-col items-center p-6 bg-card rounded-3xl border shadow-sm hover:shadow-md transition-shadow"
+                >
                   <div className="w-14 h-14 bg-primary/5 rounded-2xl flex items-center justify-center mb-4">
-                    <feature.icon className="w-7 h-7 text-primary" />
+                    <feature.icon className="w-7 h-7 text-primary" aria-hidden="true" />
                   </div>
                   <h3 className="text-xl font-bold mb-2">{feature.title}</h3>
                   <p className="text-muted-foreground text-sm leading-relaxed">{feature.desc}</p>
@@ -228,32 +263,39 @@ export default function HomePage() {
           <div className="flex flex-row justify-between items-center gap-2 sm:gap-3">
             <Link href="/" className="flex items-center gap-2 md:gap-3">
               <div className="p-1.5 bg-primary/10 rounded-lg">
-                <Cat className="w-5 h-5 text-primary" />
+                <Cat className="w-5 h-5 text-primary" aria-hidden="true" />
               </div>
               <span className="text-base sm:text-lg font-bold">猫の体重記録</span>
             </Link>
             <div className="flex items-center gap-2">
               <div className="text-right hidden md:block">
-                <p className="text-sm font-medium">{user.displayName}</p>
+                <p className="text-sm font-medium">{displayName || "ゲスト"}</p>
                 <p className="text-xs text-muted-foreground">{user.email}</p>
               </div>
+              <ThemeToggle />
               <Button variant="outline" size="icon" asChild className="sm:hidden w-9 h-9">
                 <Link href="/settings" aria-label="設定">
-                  <Settings className="w-4 h-4" />
+                  <Settings className="w-4 h-4" aria-hidden="true" />
                 </Link>
               </Button>
               <Button variant="outline" size="sm" asChild className="hidden sm:inline-flex">
                 <Link href="/settings">
-                  <Settings className="w-4 h-4 mr-2" />
+                  <Settings className="w-4 h-4" aria-hidden="true" />
                   <span>設定</span>
                 </Link>
               </Button>
 
-              <Button variant="outline" size="icon" onClick={() => setShowLogoutDialog(true)} className="sm:hidden w-9 h-9">
-                <LogOut className="w-4 h-4" />
+              <Button
+                variant="outline"
+                size="icon"
+                onClick={() => setShowLogoutDialog(true)}
+                className="sm:hidden w-9 h-9"
+                aria-label="ログアウト"
+              >
+                <LogOut className="w-4 h-4" aria-hidden="true" />
               </Button>
               <Button variant="outline" size="sm" onClick={() => setShowLogoutDialog(true)} className="hidden sm:inline-flex">
-                <LogOut className="w-4 h-4 mr-2" />
+                <LogOut className="w-4 h-4" aria-hidden="true" />
                 <span>ログアウト</span>
               </Button>
             </div>
@@ -269,12 +311,31 @@ export default function HomePage() {
               <p className="text-xs sm:text-sm md:text-base text-muted-foreground mt-1">登録している猫ちゃんの一覧</p>
             </div>
             <Button size="lg" className="w-full sm:w-auto" onClick={() => setShowAddDialog(true)}>
-              <Plus className="w-4 h-4 mr-2" />
+              <Plus className="w-4 h-4" aria-hidden="true" />
               <span>猫を追加</span>
             </Button>
           </div>
 
-          {loadingCats ? (
+          {loadError ? (
+            <Card className="border-destructive/40">
+              <CardContent className="py-10 text-center space-y-4">
+                <div className="inline-flex items-center justify-center p-3 bg-destructive/10 rounded-2xl text-destructive">
+                  <AlertCircle className="w-7 h-7" aria-hidden="true" />
+                </div>
+                <p className="text-sm sm:text-base text-destructive font-medium">{loadError}</p>
+                <Button
+                  variant="outline"
+                  onClick={() => {
+                    setCatsState(null)
+                    setRetryKey((key) => key + 1)
+                  }}
+                >
+                  <RefreshCw className="w-4 h-4" aria-hidden="true" />
+                  再読み込み
+                </Button>
+              </CardContent>
+            </Card>
+          ) : loadingCats ? (
             <div className="flex justify-center py-12">
               <CatLoader />
             </div>
@@ -282,14 +343,14 @@ export default function HomePage() {
             <Card className="border-dashed border-2">
               <CardContent className="py-12 sm:py-16 md:py-24 text-center">
                 <div className="inline-block p-4 sm:p-6 bg-primary/5 rounded-full mb-6 text-primary">
-                  <Cat className="w-12 sm:w-16 h-12 sm:h-16" />
+                  <Cat className="w-12 sm:w-16 h-12 sm:h-16" aria-hidden="true" />
                 </div>
                 <h3 className="text-xl sm:text-2xl font-bold mb-3">猫ちゃんを登録して始めましょう</h3>
                 <p className="text-sm sm:text-base text-muted-foreground mb-8 max-w-md mx-auto">
                   愛猫の体重を定期的に記録することで、健康状態の変化にいち早く気づくことができます。まずは最初の1匹を登録しましょう。
                 </p>
                 <Button onClick={() => setShowAddDialog(true)} size="lg" className="px-8">
-                  <Plus className="w-5 h-5 mr-2" />
+                  <Plus className="w-5 h-5" aria-hidden="true" />
                   <span>猫を登録する</span>
                 </Button>
               </CardContent>
@@ -297,12 +358,11 @@ export default function HomePage() {
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 sm:gap-4 md:gap-6">
               {cats.map((cat) => {
-                const daysAgo = cat.lastWeightDate
-                  ? Math.floor((Date.now() - cat.lastWeightDate.toDate().getTime()) / (1000 * 60 * 60 * 24))
-                  : null
+                const lastWeight = typeof cat.lastWeight === "number" ? cat.lastWeight : null
+                const lastDate = cat.lastWeightDate?.toDate?.() ?? null
 
                 return (
-                  <Link key={cat.id} href={`/cat/${cat.id}`}>
+                  <Link key={cat.id} href={`/cat/${cat.id}`} className="block h-full rounded-xl">
                     <Card className="hover:shadow-lg hover:scale-[1.02] transition-all duration-200 cursor-pointer h-full flex flex-col">
                       <CardHeader className="p-3 sm:p-4 md:p-6 flex-1">
                         <div className="flex items-start justify-between gap-2 sm:gap-3">
@@ -313,25 +373,25 @@ export default function HomePage() {
                             </CardDescription>
                           </div>
                           <div className="p-1.5 md:p-2 bg-primary/10 rounded-lg flex-shrink-0">
-                            <Cat className="w-4 sm:w-5 md:w-6 h-4 sm:h-5 md:h-6 text-primary" />
+                            <Cat className="w-4 sm:w-5 md:w-6 h-4 sm:h-5 md:h-6 text-primary" aria-hidden="true" />
                           </div>
                         </div>
 
                         <div className="mt-4 space-y-2">
-                          {cat.lastWeight ? (
+                          {lastWeight !== null ? (
                             <div className="flex items-end justify-between">
                               <div className="space-y-0.5">
-                                <p className="text-[10px] sm:text-xs text-muted-foreground uppercase tracking-wider font-semibold">
+                                <p className="text-xs text-muted-foreground uppercase tracking-wider font-semibold">
                                   最新の体重
                                 </p>
                                 <p className="text-lg sm:text-xl md:text-2xl font-bold">
-                                  {cat.lastWeight.toFixed(2)}
+                                  {lastWeight.toFixed(2)}
                                   <span className="text-xs sm:text-sm font-normal ml-1">kg</span>
                                 </p>
                               </div>
-                              <p className="text-[10px] sm:text-xs text-muted-foreground mb-1">
-                                {daysAgo === 0 ? "今日" : daysAgo === 1 ? "昨日" : `${daysAgo}日前`}
-                              </p>
+                              {lastDate && (
+                                <p className="text-xs text-muted-foreground mb-1">{relativeDateLabel(lastDate)}</p>
+                              )}
                             </div>
                           ) : (
                             <div className="py-2">
@@ -341,11 +401,16 @@ export default function HomePage() {
                         </div>
                       </CardHeader>
                       <CardContent className="p-3 pt-0 sm:p-4 sm:pt-0 md:p-6 md:pt-0">
-                        <Button variant="outline" className="w-full bg-secondary/50 text-xs sm:text-sm md:text-base h-8 sm:h-10">
-                          <TrendingUp className="w-3 h-3 sm:w-4 sm:h-4 mr-1 sm:mr-2" />
+                        <span
+                          className={cn(
+                            buttonVariants({ variant: "outline" }),
+                            "w-full bg-secondary/50 text-xs sm:text-sm md:text-base h-8 sm:h-10",
+                          )}
+                        >
+                          <TrendingUp className="w-3 h-3 sm:w-4 sm:h-4" aria-hidden="true" />
                           <span className="hidden sm:inline">体重記録を見る</span>
                           <span className="sm:hidden">記録を見る</span>
-                        </Button>
+                        </span>
                       </CardContent>
                     </Card>
                   </Link>
@@ -359,10 +424,7 @@ export default function HomePage() {
       <AddCatDialog
         open={showAddDialog}
         onClose={() => setShowAddDialog(false)}
-        onSuccess={() => {
-          setShowAddDialog(false)
-          loadCats()
-        }}
+        onSuccess={() => setShowAddDialog(false)}
       />
 
       <AlertDialog open={showLogoutDialog} onOpenChange={setShowLogoutDialog}>

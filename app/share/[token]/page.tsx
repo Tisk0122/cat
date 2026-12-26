@@ -2,91 +2,103 @@
 
 import { useParams } from "next/navigation"
 import { useEffect, useState } from "react"
-import { collection, query, where, getDocs, orderBy } from "firebase/firestore"
+import { collection, doc, getDoc, getDocs, orderBy, query, where } from "firebase/firestore"
 import { db } from "@/lib/firebase"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Cat } from "lucide-react"
 import { WeightChart } from "@/components/weight-chart"
+import { CatLoader } from "@/components/cat-loader"
+import { formatWeightDate } from "@/lib/date"
+import { isValidShareToken } from "@/lib/share"
+import type { WeightRecord } from "@/lib/types"
 import Link from "next/link"
 
-interface CatData {
+interface SharedCat {
   id: string
   name: string
-  breed?: string
-}
-
-interface WeightRecord {
-  id: string
-  catId: string
-  weight: number
-  date: any
-  note?: string
+  breed: string | null
+  targetWeight: number | null
 }
 
 export default function SharePage() {
   const params = useParams()
   const token = params.token as string
 
-  const [cat, setCat] = useState<CatData | null>(null)
+  const [cat, setCat] = useState<SharedCat | null>(null)
   const [weights, setWeights] = useState<WeightRecord[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(false)
 
   useEffect(() => {
-    loadSharedData()
-  }, [token])
+    let cancelled = false
 
-  const loadSharedData = async () => {
-    try {
-      // Find cat by share token
-      const catsRef = collection(db, "cats")
-      const q = query(catsRef, where("shareToken", "==", token))
-      const querySnapshot = await getDocs(q)
+    const load = async () => {
+      try {
+        // トークンの形式を確認する
+        if (!isValidShareToken(token)) {
+          if (!cancelled) setError(true)
+          return
+        }
 
-      if (querySnapshot.empty) {
-        setError(true)
-        setLoading(false)
-        return
+        // 共有ドキュメントから表示用の公開情報を取得する（ログイン不要）
+        const shareSnap = await getDoc(doc(db, "shares", token))
+        if (!shareSnap.exists()) {
+          if (!cancelled) setError(true)
+          return
+        }
+        const shareData = shareSnap.data()
+        const catId = shareData.catId
+        if (typeof catId !== "string" || !catId) {
+          if (!cancelled) setError(true)
+          return
+        }
+        const catData: SharedCat = {
+          id: catId,
+          name: typeof shareData.catName === "string" && shareData.catName ? shareData.catName : "愛猫",
+          breed: typeof shareData.breed === "string" && shareData.breed ? shareData.breed : null,
+          targetWeight: typeof shareData.targetWeight === "number" ? shareData.targetWeight : null,
+        }
+
+        // 体重記録を取得する
+        const weightsQuery = query(
+          collection(db, "weights"),
+          where("catId", "==", catId),
+          orderBy("date", "desc"),
+        )
+        const weightsSnapshot = await getDocs(weightsQuery)
+        if (cancelled) return
+
+        setCat(catData)
+        setWeights(weightsSnapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() }) as WeightRecord))
+      } catch (err) {
+        console.error("Error loading shared data:", err)
+        if (!cancelled) setError(true)
+      } finally {
+        if (!cancelled) setLoading(false)
       }
-
-      const catDoc = querySnapshot.docs[0]
-      const catData = { id: catDoc.id, ...catDoc.data() } as CatData
-      setCat(catData)
-
-      // Load weight records
-      const weightsRef = collection(db, "weights")
-      const weightsQuery = query(weightsRef, where("catId", "==", catDoc.id), orderBy("date", "desc"))
-      const weightsSnapshot = await getDocs(weightsQuery)
-
-      const weightsData: WeightRecord[] = []
-      weightsSnapshot.forEach((doc) => {
-        weightsData.push({ id: doc.id, ...doc.data() } as WeightRecord)
-      })
-
-      setWeights(weightsData)
-    } catch (error) {
-      console.error("Error loading shared data:", error)
-      setError(true)
-    } finally {
-      setLoading(false)
     }
-  }
+
+    void load()
+    return () => {
+      cancelled = true
+    }
+  }, [token])
 
   if (loading) {
     return (
-      <div className="min-h-screen flex items-center justify-center">
-        <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-primary" />
+      <div className="min-h-screen flex items-center justify-center bg-background">
+        <CatLoader />
       </div>
     )
   }
 
   if (error || !cat) {
     return (
-      <div className="min-h-screen bg-background flex items-center justify-center">
+      <div className="min-h-screen bg-background flex items-center justify-center px-4">
         <Card className="max-w-md">
           <CardHeader>
             <CardTitle>記録が見つかりません</CardTitle>
-            <CardDescription>このURLは無効か、削除された可能性があります</CardDescription>
+            <CardDescription>このURLは無効か、共有が停止された可能性があります</CardDescription>
           </CardHeader>
           <CardContent>
             <Link href="/" className="text-primary hover:underline">
@@ -105,7 +117,7 @@ export default function SharePage() {
           <div className="flex items-center">
             <Link href="/" className="flex items-center gap-2 md:gap-3">
               <div className="p-1.5 bg-primary/10 rounded-lg">
-                <Cat className="w-5 h-5 text-primary" />
+                <Cat className="w-5 h-5 text-primary" aria-hidden="true" />
               </div>
               <span className="text-base sm:text-lg font-bold">猫の体重記録</span>
             </Link>
@@ -117,11 +129,11 @@ export default function SharePage() {
         <div className="max-w-6xl mx-auto space-y-8">
           <div className="flex items-start gap-3 sm:gap-4">
             <div className="p-2 sm:p-3 bg-primary/10 rounded-lg sm:rounded-xl">
-              <Cat className="w-8 h-8 sm:w-10 sm:h-10 text-primary" />
+              <Cat className="w-8 h-8 sm:w-10 sm:h-10 text-primary" aria-hidden="true" />
             </div>
             <div>
               <h1 className="text-3xl sm:text-4xl font-bold">{cat.name}</h1>
-              {cat.breed && <p className="text-md sm:text-lg text-muted-foreground mt-1">{cat.breed}</p>}
+              {cat.breed && <p className="text-base sm:text-lg text-muted-foreground mt-1">{cat.breed}</p>}
               <p className="text-xs sm:text-sm text-muted-foreground mt-2">この記録は共有されています（閲覧のみ）</p>
             </div>
           </div>
@@ -133,7 +145,7 @@ export default function SharePage() {
                 <CardDescription>過去の記録をグラフで表示</CardDescription>
               </CardHeader>
               <CardContent>
-                <WeightChart weights={weights} />
+                <WeightChart weights={weights} targetWeight={cat.targetWeight} />
               </CardContent>
             </Card>
           )}
@@ -156,16 +168,16 @@ export default function SharePage() {
                       className="flex flex-col sm:flex-row sm:justify-between sm:items-center gap-2 p-3 sm:p-4 border rounded-lg"
                     >
                       <div>
-                        <p className="font-semibold text-md sm:text-lg">{weight.weight.toFixed(2)} kg</p>
+                        <p className="font-semibold text-base sm:text-lg">{weight.weight.toFixed(2)} kg</p>
                         <p className="text-xs sm:text-sm text-muted-foreground">
-                          {weight.date.toDate().toLocaleDateString("ja-JP", {
-                            year: "numeric",
-                            month: "long",
-                            day: "numeric",
-                          })}
+                          {formatWeightDate(weight.date.toDate())}
                         </p>
                       </div>
-                      {weight.note && <p className="text-xs sm:text-sm text-muted-foreground mt-1 sm:mt-0 sm:text-right">{weight.note}</p>}
+                      {weight.note && (
+                        <p className="text-xs sm:text-sm text-muted-foreground mt-1 sm:mt-0 sm:text-right break-words">
+                          {weight.note}
+                        </p>
+                      )}
                     </div>
                   ))}
                 </div>

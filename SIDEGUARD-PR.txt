@@ -1,0 +1,3 @@
+Sideguard PR review for package.json
+Are the changed dependencies intended and are sensitive values kept out of the diff?
+Choose Only select repositories. Verify one usable repo in Sideguard. Open a docs-only PR. Under Checks > Sideguard verify App 5865035. Record PR number, full PR head SHA, check SHA and result. Recheck after each push. Incomplete checks are unverified.

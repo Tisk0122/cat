@@ -2,81 +2,157 @@ rules_version = '2';
 
 service cloud.firestore {
   match /databases/{database}/documents {
-    // ユーザーがログインしているかチェック
     function isSignedIn() {
       return request.auth != null;
     }
-    
-    // リソースのオーナーかチェック
-    function isOwner(ownerId) {
-      return isSignedIn() && request.auth.uid == ownerId;
+
+    function catPath(catId) {
+      return /databases/$(database)/documents/cats/$(catId);
     }
-    
-    // 共同編集者かチェック
-    function isCollaborator(catData) {
-      return isSignedIn() && (
-        catData.collaboratorIds != null &&
-        catData.collaboratorIds.hasAny([request.auth.uid])
-      );
+
+    function isCatOwner(catId) {
+      return isSignedIn() && exists(catPath(catId)) &&
+        get(catPath(catId)).data.ownerId == request.auth.uid;
     }
-    
-    // 猫のコレクション
+
+    function isCatCollaborator(catId) {
+      return isSignedIn() && exists(catPath(catId)) &&
+        request.auth.uid in get(catPath(catId)).data.collaboratorIds;
+    }
+
+    function isCatShared(catId) {
+      return exists(catPath(catId)) &&
+        get(catPath(catId)).data.get('shareToken', null) != null;
+    }
+
+    function canEditCat(catId) {
+      return isCatOwner(catId) || isCatCollaborator(catId);
+    }
+
+    function isValidCatData(data) {
+      return data.name is string &&
+        data.name.size() > 0 &&
+        data.name.size() <= 50 &&
+        (!data.keys().hasAny(['breed']) || data.breed == null ||
+          (data.breed is string && data.breed.size() <= 50));
+    }
+
+    // ユーザー
+    match /users/{userId} {
+      // 共同編集の招待のため、ログインユーザーはユーザーを検索できる
+      allow read: if isSignedIn();
+
+      allow create: if isSignedIn() &&
+        request.auth.uid == userId &&
+        request.resource.data.uid == userId;
+
+      allow update: if isSignedIn() &&
+        request.auth.uid == userId &&
+        request.resource.data.uid == userId;
+
+      allow delete: if isSignedIn() && request.auth.uid == userId;
+    }
+
+    // 共有リンク（ドキュメント ID = 共有トークン）
+    // 共有ページに必要な公開情報だけを保存する。オーナーIDや共同編集者の情報は含めない。
+    match /shares/{token} {
+      function allowedKeys() {
+        return ['catId', 'catName', 'breed', 'targetWeight', 'createdAt', 'updatedAt'];
+      }
+
+      function isValidShareData(data) {
+        return data.catId is string &&
+          data.catId.size() > 0 &&
+          data.catId.size() <= 128 &&
+          data.catName is string &&
+          data.catName.size() > 0 &&
+          data.catName.size() <= 50 &&
+          (!data.keys().hasAny(['breed']) || data.breed == null ||
+            (data.breed is string && data.breed.size() <= 50)) &&
+          (!data.keys().hasAny(['targetWeight']) || data.targetWeight == null ||
+            (data.targetWeight is number && data.targetWeight > 0 && data.targetWeight <= 20));
+      }
+
+      // トークンを知っている人だけが単体取得できる（未ログインでも可）
+      allow get: if true;
+      allow list: if false;
+
+      allow create: if isSignedIn() &&
+        request.resource.data.keys().hasOnly(allowedKeys()) &&
+        isValidShareData(request.resource.data) &&
+        isCatOwner(request.resource.data.catId);
+
+      allow update: if isSignedIn() &&
+        resource.data.catId is string &&
+        request.resource.data.keys().hasOnly(allowedKeys()) &&
+        request.resource.data.catId == resource.data.catId &&
+        isValidShareData(request.resource.data) &&
+        isCatOwner(resource.data.catId);
+
+      allow delete: if isSignedIn() &&
+        resource.data.catId is string &&
+        isCatOwner(resource.data.catId);
+    }
+
+    // 猫
     match /cats/{catId} {
-      // 読み取り: shareTokenがある場合は誰でも、なければオーナーか共同編集者のみ
-      allow read: if resource.data.shareToken != null || 
-                     isOwner(resource.data.ownerId) || 
-                     isCollaborator(resource.data);
-      
-      // 作成: ログインユーザーのみ、ownerIdは自分のuidのみ
-      allow create: if isSignedIn() && 
-                       request.resource.data.ownerId == request.auth.uid;
-      
-      // 更新: オーナーのみ
-      allow update: if isOwner(resource.data.ownerId) &&
-                       request.resource.data.ownerId == resource.data.ownerId;
-      
-      // 削除: オーナーのみ
-      allow delete: if isOwner(resource.data.ownerId);
+      // 一覧: オーナーまたは共同編集者のみ
+      allow list: if isSignedIn() && (
+        resource.data.ownerId == request.auth.uid ||
+        request.auth.uid in resource.data.collaboratorIds
+      );
+
+      // 単体取得: オーナー・共同編集者のみ（共有ページは shares の公開情報を使う）
+      allow get: if isSignedIn() && (
+        resource.data.ownerId == request.auth.uid ||
+        request.auth.uid in resource.data.collaboratorIds
+      );
+
+      allow create: if isSignedIn() &&
+        request.resource.data.ownerId == request.auth.uid &&
+        isValidCatData(request.resource.data);
+
+      // オーナーは全項目を更新できる（ownerId は変更不可）
+      // 共同編集者は最新体重のキャッシュ項目だけ更新できる
+      allow update: if (isCatOwner(catId) &&
+          request.resource.data.ownerId == resource.data.ownerId &&
+          isValidCatData(request.resource.data)) ||
+        (isSignedIn() &&
+          request.auth.uid in resource.data.collaboratorIds &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lastWeight', 'lastWeightDate']));
+
+      allow delete: if isCatOwner(catId);
     }
-    
-    // 体重記録のコレクション
+
+    // 体重記録
     match /weights/{weightId} {
-      // 読み取り: 対応する猫のデータを取得してチェック
-      allow read: if isSignedIn() && (
-        exists(/databases/$(database)/documents/cats/$(resource.data.catId)) &&
-        (
-          get(/databases/$(database)/documents/cats/$(resource.data.catId)).data.shareToken != null ||
-          isOwner(get(/databases/$(database)/documents/cats/$(resource.data.catId)).data.ownerId) ||
-          isCollaborator(get(/databases/$(database)/documents/cats/$(resource.data.catId)).data)
-        )
-      );
-      
-      // 作成: 猫のオーナーか共同編集者のみ
-      allow create: if isSignedIn() && (
-        exists(/databases/$(database)/documents/cats/$(request.resource.data.catId)) &&
-        (
-          isOwner(get(/databases/$(database)/documents/cats/$(request.resource.data.catId)).data.ownerId) ||
-          isCollaborator(get(/databases/$(database)/documents/cats/$(request.resource.data.catId)).data)
-        )
-      );
-      
-      // 更新: 猫のオーナーか共同編集者のみ
-      allow update: if isSignedIn() && (
-        exists(/databases/$(database)/documents/cats/$(resource.data.catId)) &&
-        (
-          isOwner(get(/databases/$(database)/documents/cats/$(resource.data.catId)).data.ownerId) ||
-          isCollaborator(get(/databases/$(database)/documents/cats/$(resource.data.catId)).data)
-        )
-      );
-      
-      // 削除: 猫のオーナーか共同編集者のみ
-      allow delete: if isSignedIn() && (
-        exists(/databases/$(database)/documents/cats/$(resource.data.catId)) &&
-        (
-          isOwner(get(/databases/$(database)/documents/cats/$(resource.data.catId)).data.ownerId) ||
-          isCollaborator(get(/databases/$(database)/documents/cats/$(resource.data.catId)).data)
-        )
-      );
+      function isValidWeightData(data) {
+        return data.weight is number &&
+          data.weight > 0 &&
+          data.weight <= 20 &&
+          data.date is timestamp &&
+          (!data.keys().hasAny(['note']) || data.note == null ||
+            (data.note is string && data.note.size() <= 200));
+      }
+
+      allow list: if isCatOwner(resource.data.catId) ||
+        isCatCollaborator(resource.data.catId) ||
+        isCatShared(resource.data.catId);
+
+      allow get: if isCatOwner(resource.data.catId) ||
+        isCatCollaborator(resource.data.catId) ||
+        isCatShared(resource.data.catId);
+
+      allow create: if isSignedIn() &&
+        canEditCat(request.resource.data.catId) &&
+        isValidWeightData(request.resource.data);
+
+      allow update: if isSignedIn() &&
+        canEditCat(resource.data.catId) &&
+        request.resource.data.catId == resource.data.catId &&
+        isValidWeightData(request.resource.data);
+
+      allow delete: if isSignedIn() && canEditCat(resource.data.catId);
     }
   }
 }

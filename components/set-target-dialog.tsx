@@ -16,30 +16,51 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Target } from "lucide-react"
-
 import { useToast } from "@/hooks/use-toast"
+import { LIMITS, isValidWeight } from "@/lib/validation"
 
 interface SetTargetDialogProps {
   open: boolean
   onClose: () => void
   catId: string
-  currentTarget?: number
-  onSuccess: () => void
+  currentTarget?: number | null
+  onSuccess: (targetWeight: number | null) => void
 }
 
 export function SetTargetDialog({ open, onClose, catId, currentTarget, onSuccess }: SetTargetDialogProps) {
+  return (
+    <Dialog open={open} onOpenChange={(nextOpen) => (nextOpen ? undefined : onClose())}>
+      {open ? (
+        <SetTargetForm catId={catId} currentTarget={currentTarget} onClose={onClose} onSuccess={onSuccess} />
+      ) : null}
+    </Dialog>
+  )
+}
+
+function SetTargetForm({
+  catId,
+  currentTarget,
+  onClose,
+  onSuccess,
+}: {
+  catId: string
+  currentTarget?: number | null
+  onClose: () => void
+  onSuccess: (targetWeight: number | null) => void
+}) {
   const { toast } = useToast()
-  const [targetWeight, setTargetWeight] = useState(currentTarget?.toString() || "")
+  const [targetWeight, setTargetWeight] = useState(currentTarget != null ? currentTarget.toString() : "")
   const [submitting, setSubmitting] = useState(false)
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
 
-    const weightValue = targetWeight.trim() ? Number.parseFloat(targetWeight) : null
-    if (weightValue !== null && (isNaN(weightValue) || weightValue <= 0)) {
+    const trimmed = targetWeight.trim()
+    const weightValue = trimmed ? Number.parseFloat(trimmed) : null
+    if (weightValue !== null && !isValidWeight(weightValue)) {
       toast({
         title: "入力エラー",
-        description: "正しい体重を入力してください",
+        description: `目標体重は 0 より大きく ${LIMITS.weightMaxKg} kg 以下で入力してください`,
         variant: "destructive",
       })
       return
@@ -53,10 +74,10 @@ export function SetTargetDialog({ open, onClose, catId, currentTarget, onSuccess
       })
 
       toast({
-        title: "目標体重を設定しました",
-        description: weightValue ? `${weightValue}kgに設定しました` : "目標体重を解除しました",
+        title: weightValue ? "目標体重を設定しました" : "目標体重を解除しました",
+        description: weightValue ? `${weightValue.toFixed(2)} kg に設定しました` : "目標体重を未設定にしました",
       })
-      onSuccess()
+      onSuccess(weightValue)
       onClose()
     } catch (error) {
       console.error("Error setting target:", error)
@@ -71,41 +92,42 @@ export function SetTargetDialog({ open, onClose, catId, currentTarget, onSuccess
   }
 
   return (
-    <Dialog open={open} onOpenChange={onClose}>
-      <DialogContent className="w-[95vw] sm:max-w-md">
-        <form onSubmit={handleSubmit}>
-          <DialogHeader>
-            <DialogTitle className="flex items-center gap-2">
-              <Target className="h-5 w-5" />
-              目標体重を設定
-            </DialogTitle>
-            <DialogDescription>目標体重を設定すると、グラフに目標線が表示されます</DialogDescription>
-          </DialogHeader>
+    <DialogContent className="w-[95vw] sm:max-w-md">
+      <form onSubmit={handleSubmit}>
+        <DialogHeader>
+          <DialogTitle className="flex items-center gap-2">
+            <Target className="h-5 w-5" aria-hidden="true" />
+            目標体重を設定
+          </DialogTitle>
+          <DialogDescription>目標体重を設定すると、グラフに目標線が表示されます</DialogDescription>
+        </DialogHeader>
 
-          <div className="space-y-4 py-4">
-            <div className="space-y-2">
-              <Label htmlFor="target">目標体重 (kg)</Label>
-              <Input
-                id="target"
-                type="number"
-                step="0.01"
-                value={targetWeight}
-                onChange={(e) => setTargetWeight(e.target.value)}
-                placeholder="例: 4.5（空白で解除）"
-              />
-            </div>
+        <div className="space-y-4 py-4">
+          <div className="space-y-2">
+            <Label htmlFor="target">目標体重 (kg)</Label>
+            <Input
+              id="target"
+              type="number"
+              inputMode="decimal"
+              step="0.01"
+              min="0.01"
+              max={LIMITS.weightMaxKg}
+              value={targetWeight}
+              onChange={(e) => setTargetWeight(e.target.value)}
+              placeholder="例: 4.5（空白で解除）"
+            />
           </div>
+        </div>
 
-          <DialogFooter>
-            <Button type="button" variant="outline" onClick={onClose} disabled={submitting}>
-              キャンセル
-            </Button>
-            <Button type="submit" disabled={submitting}>
-              {submitting ? "設定中..." : "設定"}
-            </Button>
-          </DialogFooter>
-        </form>
-      </DialogContent>
-    </Dialog>
+        <DialogFooter>
+          <Button type="button" variant="outline" onClick={onClose} disabled={submitting}>
+            キャンセル
+          </Button>
+          <Button type="submit" disabled={submitting}>
+            {submitting ? "設定中..." : "設定"}
+          </Button>
+        </DialogFooter>
+      </form>
+    </DialogContent>
   )
 }
